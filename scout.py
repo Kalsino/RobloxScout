@@ -79,7 +79,7 @@ with db() as d:
 def discover():
  global rotation
  ids=set(C['universe_ids']); successes=0
- terms=list(dict.fromkeys(C['keywords']+TERMS)); selected=[terms[(rotation+j)%len(terms)] for j in range(min(3,len(terms)))]; rotation=(rotation+len(selected))%len(terms)
+ terms=list(dict.fromkeys(C['keywords']+TERMS)); selected=[terms[(rotation+j)%len(terms)] for j in range(min(8,len(terms)))]; rotation=(rotation+len(selected))%len(terms)
  for keyword in selected:
   url='https://apis.roblox.com/search-api/omni-search?'+urllib.parse.urlencode({'searchQuery':keyword,'pageType':'all','sessionId':'local-scout'})
   result=request(url)
@@ -125,7 +125,7 @@ def rolimons():
   if p in cache:ids.add(cache[p])
   else:pending.append((row[1],p))
  # Resolve a bounded number per scan; prioritize smaller active games.
- for _,p in sorted(pending,key=lambda x:(abs(x[0]-200),x[1]))[:20]:
+ for _,p in sorted(pending)[:60]:
   r=request('https://apis.roblox.com/universes/v1/places/'+str(p)+'/universe') or {}
   if r.get('universeId'):
    u=int(r['universeId']);ids.add(u)
@@ -171,32 +171,37 @@ def poll(ids):
   ratings={v['id']:100*v['upVotes']/(v['upVotes']+v['downVotes']) for v in votes.get('data',[]) if v['upVotes']+v['downVotes']}
   pending_alerts=[]
   with db() as d:
+   now=int(time.time())
+   prevs=dict(d.execute('SELECT id,MIN(ccu) FROM history WHERE id = ANY(?) AND t>=? GROUP BY id',(batch,now-3600)).fetchall())
+   recent={r[0] for r in d.execute('SELECT DISTINCT id FROM history WHERE id = ANY(?) AND t>=?',(batch,now-180))}
+   seen=set(d.execute('SELECT id,stage FROM alerts WHERE id = ANY(?)',(batch,)).fetchall())
+   oldmap={(i,stage):(t,c) for i,stage,t,c in d.execute('SELECT id,stage,t,ccu FROM breakout WHERE id = ANY(?)',(batch,))}
+   game_rows=[]; creator_rows=[]; history_rows=[]
    for g in data.get('data',[]):
-    i=g['id']; c=g.get('playing',0); v=g.get('visits',0); ratio=v/c if c else None; rating=ratings.get(i); review=classify(g); now=int(time.time())
-    prev=d.execute('SELECT MIN(ccu) FROM history WHERE id=? AND t>=?',(i,now-3600)).fetchone()[0]
-    stage='watch'
+    i=g['id']; c=g.get('playing',0); v=g.get('visits',0); ratio=v/c if c else None; rating=ratings.get(i); review=classify(g)
+    prev=prevs.get(i); stage='watch'
     if c>=C['early_alert_ccu'] and ratio is not None and 0<=ratio<=min(1000,C['max_visits_per_ccu']) and rating is not None and rating>=max(50,C['minimum_approval_percent']) and not review.startswith('excluded'):
      if c>=max(500,C['minimum_ccu']):stage='NUMERICAL MATCH'
      elif prev is not None and c>=max(prev*1.25,prev+10):stage='EARLY GROWTH'
-    if C['require_discord']:stage='watch' # fail closed until link is manually verified
+    if C['require_discord']:stage='watch'
     creator=g.get('creator') or {}
     if creator.get('id') and creator.get('type') in ('User','Group'):
-     d.execute('INSERT INTO creators VALUES(?,?,?,?) ON CONFLICT (id) DO UPDATE SET kind=EXCLUDED.kind,owner=EXCLUDED.owner,name=EXCLUDED.name',(i,creator['type'],creator['id'],creator.get('name') or ''))
-    d.execute('INSERT INTO games VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,ccu=EXCLUDED.ccu,visits=EXCLUDED.visits,rating=EXCLUDED.rating,ratio=EXCLUDED.ratio,stage=EXCLUDED.stage,updated=EXCLUDED.updated,place=EXCLUDED.place,review=EXCLUDED.review',(i,g['name'],c,v,rating,ratio,stage,now,g['rootPlaceId'],review))
-    if c>=10 and not d.execute('SELECT 1 FROM history WHERE id=? AND t>=? LIMIT 1',(i,now-180)).fetchone():
-     d.execute('INSERT INTO history VALUES(?,?,?)',(i,now,c))
-    seen=d.execute('SELECT 1 FROM alerts WHERE id=? AND stage=?',(i,stage)).fetchone()
-    old=d.execute('SELECT t,ccu FROM breakout WHERE id=? AND stage=?',(i,stage)).fetchone()
-    repeat=old is not None and now-old[0]>=3600 and c>=max(old[1]*1.5,old[1]+50)
-    if stage!='watch' and (not seen or repeat): pending_alerts.append((g,i,stage,ratio,rating,now,c))
+     creator_rows.append((i,creator['type'],creator['id'],creator.get('name') or ''))
+    game_rows.append((i,g['name'],c,v,rating,ratio,stage,now,g['rootPlaceId'],review))
+    if c>=10 and i not in recent: history_rows.append((i,now,c))
+    old=oldmap.get((i,stage)); repeat=old is not None and now-old[0]>=3600 and c>=max(old[1]*1.5,old[1]+50)
+    if stage!='watch' and ((i,stage) not in seen or repeat): pending_alerts.append((g,i,stage,ratio,rating,now,c))
+   if creator_rows:d.executemany('INSERT INTO creators VALUES(?,?,?,?) ON CONFLICT (id) DO UPDATE SET kind=EXCLUDED.kind,owner=EXCLUDED.owner,name=EXCLUDED.name',creator_rows)
+   if game_rows:d.executemany('INSERT INTO games VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,ccu=EXCLUDED.ccu,visits=EXCLUDED.visits,rating=EXCLUDED.rating,ratio=EXCLUDED.ratio,stage=EXCLUDED.stage,updated=EXCLUDED.updated,place=EXCLUDED.place,review=EXCLUDED.review',game_rows)
+   if history_rows:d.executemany('INSERT INTO history VALUES(?,?,?)',history_rows)
   successful+=len(data.get("data",[]))
-  report("Live polling",f"Saved {len(data.get('data',[]))} games in batch; {successful} this pass")
+  report("Live polling",f"Saved {len(data.get('data',[]))} games in batch; {successful} this pass; {sum(r[6]=='NUMERICAL MATCH' for r in game_rows)} qualified; {sum(r[4] is None for r in game_rows)} missing ratings")
   for g,i,stage,ratio,rating,now,c in pending_alerts:
    if notify(g,stage,ratio,rating):
     with db() as d:
      d.execute('INSERT INTO alerts VALUES(?,?) ON CONFLICT (id,stage) DO NOTHING',(i,stage))
      d.execute('INSERT INTO breakout VALUES(?,?,?,?) ON CONFLICT (id,stage) DO UPDATE SET t=EXCLUDED.t,ccu=EXCLUDED.ccu',(i,stage,now,c))
-  time.sleep(2)
+  time.sleep(1)
  return successful
 def imported_ids():
  path=ROOT/'discovery_ids.txt'
@@ -242,13 +247,14 @@ def public_page_inner(name,url):
   if code!=404: raise
   rp.parse([])
  if not rp.can_fetch('LocalRobloxScout',url): raise RuntimeError('robots.txt disallows page')
- with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'LocalRobloxScout'}),timeout=15) as r: raw=bounded_read(r, 2*1024*1024).decode('utf-8','replace')
+ with network_slots:
+  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'LocalRobloxScout'}),timeout=15) as r: raw=bounded_read(r, 4*1024*1024).decode('utf-8','replace')
  raw=html.unescape(raw).replace(r'\/','/')
  ids=set(map(int,re.findall(r'"universeId"\s*:\s*"?(\d+)',raw)))
  # Only explicit universe IDs or resolved Roblox place links are trusted.
  places=set(map(int,re.findall(r'https?://(?:www\.)?roblox\.com/games/(\d+)',raw)))
  with db() as d: cache=dict(d.execute('SELECT place,universe FROM place_cache'))
- for p in sorted(places)[:20]:
+ for p in sorted(places)[:100]:
   if p not in cache:
    result=request('https://apis.roblox.com/universes/v1/places/'+str(p)+'/universe') or {}
    if result.get('universeId'):
@@ -261,14 +267,14 @@ def public_page_inner(name,url):
 def worker(name,fn,interval):
  while True:
   try:
-   ids=fn(); remember(ids,name); report(name,f'{len(ids)} IDs returned' if ids else 'No IDs returned; page may require JavaScript or have changed')
+   ids=fn(); new=remember(ids,name); report(name,f'{len(ids)} IDs returned; {new} new source associations')
   except Exception as e: report(name,'Unavailable: '+str(e))
   time.sleep(interval)
 
 def creator_catalogs():
  ids=set(); now=int(time.time())
  with db() as d:
-  owners=d.execute("SELECT c.kind,c.owner FROM creators c JOIN games g ON g.id=c.id LEFT JOIN creator_scans x ON x.kind=c.kind AND x.owner=c.owner WHERE g.ccu>=50 AND (x.checked IS NULL OR x.checked<?) GROUP BY c.kind,c.owner ORDER BY MIN(g.ccu) ASC LIMIT 5",(now-86400,)).fetchall()
+  owners=d.execute("SELECT c.kind,c.owner FROM creators c JOIN games g ON g.id=c.id LEFT JOIN creator_scans x ON x.kind=c.kind AND x.owner=c.owner WHERE g.ccu>=50 AND (x.checked IS NULL OR x.checked<?) GROUP BY c.kind,c.owner ORDER BY MIN(g.ccu) ASC LIMIT 20",(now-86400,)).fetchall()
  for kind,owner in owners:
   endpoint='groups' if kind=='Group' else 'users'
   result=request(f'https://games.roblox.com/v2/{endpoint}/{owner}/games?accessFilter=Public&limit=50&sortOrder=Desc')
@@ -301,13 +307,13 @@ def loop():
    hot=sorted((t,i) for t,i in due if known.get(i,(0,0))[0]>=50)
    cold=sorted((t,i) for t,i in due if known.get(i,(0,0))[0]<50)
    new=[(t,i) for t,i in cold if i not in known]
-   selected=hot[:150]+new[:200]+[(t,i) for t,i in cold if i in known][:50]; used={i for _,i in selected}
-   selected+=sorted((t,i) for t,i in due if i not in used)[:400-len(selected)]
+   selected=hot[:250]+new[:200]+[(t,i) for t,i in cold if i in known][:50]; used={i for _,i in selected}
+   selected+=sorted((t,i) for t,i in due if i not in used)[:500-len(selected)]
    success=poll([i for _,i in selected]); report('Polling',f'{len(ids)} tracked; {success} successful of {len(selected)} attempted; {max(0,len(due)-len(selected))} overdue queued')
   except Exception as e: report('Polling',str(e)); traceback.print_exc()
-  next_poll=time.time()+(5 if selected and success else 30)
-  wake.wait((5 if selected and success else 30))
-  time.sleep(1)
+  delay=max(1,60-(time.monotonic()-start))
+  next_poll=time.time()+delay
+  time.sleep(delay)
 class Page(BaseHTTPRequestHandler):
  def do_HEAD(self):
   self.send_response(200); self.end_headers()
@@ -324,7 +330,7 @@ class Page(BaseHTTPRequestHandler):
    with db() as d: counts=d.execute('SELECT source,COUNT(*) FROM sources GROUP BY source').fetchall(); rows=(d.execute('SELECT * FROM games ORDER BY ratio ASC NULLS LAST, ccu DESC, id ASC LIMIT 200') if all_games else d.execute("SELECT * FROM games WHERE ccu>=? AND visits>=0 AND ratio>=0 AND ratio<=? AND CAST(visits AS DOUBLE PRECISION)/NULLIF(ccu,0)<=? AND rating>=? AND stage=? AND updated>? AND review NOT LIKE 'excluded:%%' AND LOWER(name) NOT LIKE 'steal a %%' AND LOWER(name) NOT LIKE 'steal an %%' AND LOWER(name) NOT LIKE 'steal the %%' ORDER BY ratio ASC, ccu DESC, id ASC LIMIT 200",(50 if early else 500,1000,1000,50,'EARLY GROWTH' if early else 'NUMERICAL MATCH',int(time.time())-1800))).fetchall(); creators={r[0]:r[1:] for r in d.execute('SELECT * FROM creators')}; polled=d.execute("SELECT COUNT(*) FROM games").fetchone()[0]; total=d.execute('SELECT COUNT(*) FROM (SELECT id FROM games UNION SELECT id FROM sources) AS tracked').fetchone()[0]
   except psycopg.Error as e:
    self.send_error(503, 'Database temporarily unavailable'); return
-  out=f'''<html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta http-equiv=refresh content=10><title>Scout 1.9.3 Cloud</title><style>body{{font:15px system-ui;background:#0b1220;color:#e4e9f0;margin:0;padding:24px}}main{{max-width:1500px;margin:auto}}h1{{letter-spacing:-1px}}.stats{{display:flex;gap:16px;flex-wrap:wrap}}.stat{{background:#172337;border:1px solid #293b53;border-radius:14px;padding:18px;min-width:150px}}.stat b{{font-size:28px;display:block}}.wrap{{overflow:auto;border:1px solid #293b53;border-radius:12px}}table{{border-collapse:collapse;width:100%;white-space:nowrap}}td,th{{padding:12px;border-bottom:1px solid #293b53;text-align:left}}th{{background:#172337}}tr:hover{{background:#172337}}a{{color:#8bc5ff}}small{{color:#9bacbf}}input{{background:#172337;color:white;border:1px solid #52647a;border-radius:8px;padding:10px;margin:16px 0;width:260px}}.tag{{color:#8ee6bb}}</style></head><body><main><small>SCOUT / 1.9.3 CLOUD</small><h1>{"All polled games — unfiltered" if all_games else "Early growth" if early else "Qualified candidates"}</h1><p>Sorted by lowest visits per concurrent player. Qualified: 500+ CCU, ratio ≤ 1,000, rating ≥ 50%. Early growth is separate. D1 and originality require manual review.</p><p><a href="/">Qualified candidates</a> · <a href="/?view=early">Early growth</a> · <a href="/?view=all">All tracked (unfiltered)</a> · Next regular scan in {max(0,int(next_poll-time.time()))}s</p><div class=stats><div class=stat><small>Tracked</small><b>{total:,}</b></div><div class=stat><small>Successfully polled</small><b>{polled:,}</b></div><div class=stat><small>Displayed games</small><b>{len(rows):,}</b></div><div class=stat><small>Early growth</small><b>{sum(r[6]=='EARLY GROWTH' for r in rows)}</b></div></div><p>D1 requires manual verification. Official game and publisher pages are linked below; social links are subject to Roblox eligibility. Publisher does not establish co-ownership.</p><input placeholder="Search game or studio" oninput="for(const r of document.querySelectorAll('tbody tr'))r.hidden=!r.textContent.toLowerCase().includes(this.value.toLowerCase())"><div class=wrap><table><thead><tr><th>Game / studio</th><th>CCU</th><th>Visits</th><th>Visits / CCU ↑</th><th>Rating</th><th>Stage</th><th>Checked</th></tr></thead><tbody>'''
+  out=f'''<html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta http-equiv=refresh content=10><title>Scout 1.7 Cloud Restore Cloud</title><style>body{{font:15px system-ui;background:#0b1220;color:#e4e9f0;margin:0;padding:24px}}main{{max-width:1500px;margin:auto}}h1{{letter-spacing:-1px}}.stats{{display:flex;gap:16px;flex-wrap:wrap}}.stat{{background:#172337;border:1px solid #293b53;border-radius:14px;padding:18px;min-width:150px}}.stat b{{font-size:28px;display:block}}.wrap{{overflow:auto;border:1px solid #293b53;border-radius:12px}}table{{border-collapse:collapse;width:100%;white-space:nowrap}}td,th{{padding:12px;border-bottom:1px solid #293b53;text-align:left}}th{{background:#172337}}tr:hover{{background:#172337}}a{{color:#8bc5ff}}small{{color:#9bacbf}}input{{background:#172337;color:white;border:1px solid #52647a;border-radius:8px;padding:10px;margin:16px 0;width:260px}}.tag{{color:#8ee6bb}}</style></head><body><main><small>SCOUT / 1.7 Cloud Restore CLOUD</small><h1>{"All polled games — unfiltered" if all_games else "Early growth" if early else "Qualified candidates"}</h1><p>Sorted by lowest visits per concurrent player. Qualified: 500+ CCU, ratio ≤ 1,000, rating ≥ 50%. Early growth is separate. D1 and originality require manual review.</p><p><a href="/">Qualified candidates</a> · <a href="/?view=early">Early growth</a> · <a href="/?view=all">All tracked (unfiltered)</a> · Next regular scan in {max(0,int(next_poll-time.time()))}s</p><div class=stats><div class=stat><small>Tracked</small><b>{total:,}</b></div><div class=stat><small>Successfully polled</small><b>{polled:,}</b></div><div class=stat><small>Displayed games</small><b>{len(rows):,}</b></div><div class=stat><small>Early growth</small><b>{sum(r[6]=='EARLY GROWTH' for r in rows)}</b></div></div><p>D1 requires manual verification. Official game and publisher pages are linked below; social links are subject to Roblox eligibility. Publisher does not establish co-ownership.</p><input placeholder="Search game or studio" oninput="for(const r of document.querySelectorAll('tbody tr'))r.hidden=!r.textContent.toLowerCase().includes(this.value.toLowerCase())"><div class=wrap><table><thead><tr><th>Game / studio</th><th>CCU</th><th>Visits</th><th>Visits / CCU ↑</th><th>Rating</th><th>Stage</th><th>Checked</th></tr></thead><tbody>'''
   for i,n,c,v,r,ratio,s,t,p,review in rows:
    kind,owner,name=creators.get(i,('',0,'')); studio=f'<small>Published by {html.escape(name)}</small>' if name else '<small>Publisher pending</small>'
    if kind=='Group': studio=f'<small>Studio: <a href="https://www.roblox.com/communities/{owner}">{html.escape(name)}</a></small>'
@@ -356,10 +362,10 @@ def guard():
   time.sleep(10)
 
 if __name__=='__main__':
- tasks=[('Manual imports',imported_ids,600),('Roblox Search',discover,60),('Roblox Charts',charts,180),('Creator catalogs',creator_catalogs,600)]
- extra=[("Rolimon's",rolimons,300)]
- experimental=[(n,lambda n=n,u=PUBLIC_PAGES[n]:public_page(n,u),1800) for n in ('Rotrends','RoRadar','RoStats','TrendScout','Huntlox')]
- for group in (tasks,extra,experimental): threading.Thread(target=schedule,args=(group,),daemon=True).start()
+ tasks=[('Roblox Search',discover,120),('Roblox Charts',charts,300),("Rolimon's",rolimons,600),('Manual imports',imported_ids,600),('Creator catalogs',creator_catalogs,180)]
+ tasks += [(n,lambda n=n,u=u:public_page(n,u),900) for n,u in PUBLIC_PAGES.items()]
+ for name,fn,interval in tasks:
+  threading.Thread(target=worker,args=(name,fn,interval),daemon=True).start()
  threading.Thread(target=loop,daemon=True).start()
  threading.Thread(target=guard,daemon=True).start()
  print('Dashboard listening on Render PORT',flush=True)
