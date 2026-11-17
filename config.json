@@ -1,0 +1,29 @@
+{
+  "minimum_ccu": 500,
+  "early_alert_ccu": 50,
+  "max_visits_per_ccu": 1000,
+  "max_game_age_days": null,
+  "minimum_approval_percent": 50,
+  "poll_minutes": 1,
+  "minimum_d1_retention": 15,
+  "unknown_retention": "manual_review",
+  "exclude_egg_games": false,
+  "exclude_modded_games": true,
+  "exclude_rpgs": true,
+  "english_only": true,
+  "require_discord": false,
+  "webhook": "",
+  "universe_ids": [],
+  "keywords": [
+    "simulator",
+    "tycoon",
+    "build",
+    "factory",
+    "incremental",
+    "obby",
+    "shop",
+    "tower",
+    "survival"
+  ],
+  "discovery_minutes": 15
+}
